@@ -4,7 +4,7 @@ from django.shortcuts import get_object_or_404, render
 from rest_framework.response import Response
 from rest_framework.authtoken.views import ObtainAuthToken
 from rest_framework.authtoken.models import Token
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.contrib.auth.backends import ModelBackend
 from config import settings 
 from .models import User,Customer, Admin
@@ -24,53 +24,52 @@ from rest_framework.views import APIView
 from django.urls import reverse
 from.permission import is_admin
 
+from django.db import transaction
+
 class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = RegisterSerializer
+    permission_classes = [AllowAny]
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        
-        verification_token = str(uuid.uuid4())
 
-        user.verification_token = verification_token
-        user.save()
+        with transaction.atomic():
+            user = serializer.save()
+            user.verification_token = str(uuid.uuid4())
+            user.save(update_fields=['verification_token'])
 
-        customer_data = {
-            'user': user.user_id,
-            'status': 'Not Member',  
-        }
-        customer_serializer = CustomerSerializerPost(data=customer_data)
-        if customer_serializer.is_valid(raise_exception=True):
+            customer_serializer = CustomerSerializerPost(
+                data={'user': user.user_id, 'status': 'Not Member'}
+            )
+            customer_serializer.is_valid(raise_exception=True)
             customer_serializer.save()
 
-        subject = 'Verifikasi Akun SEA Salon'
         verification_url = request.build_absolute_uri(
-            reverse('verify-email', kwargs={'token': verification_token})
+            reverse('verify-email', kwargs={'token': user.verification_token})
         )
-        
-        views_dir = os.path.dirname(__file__)
-        html_template_path = os.path.join(views_dir, 'email.html')
-        
-        with open(html_template_path, 'r') as file:
-            html_message = file.read()
-        
-        html_message = render_to_string(html_template_path, {'user': user, 'verification_url': verification_url})
-        plain_message = strip_tags(html_message)
-        from_email = settings.DEFAULT_FROM_EMAIL
-        to_email = user.email
-
-        send_mail(subject, plain_message, from_email, [to_email], html_message=html_message)
+        html_message = render_to_string('email.html', {
+            'user': user,
+            'verification_url': verification_url,
+        })
+        send_mail(
+            'Verifikasi Akun SEA Salon',
+            strip_tags(html_message),
+            settings.DEFAULT_FROM_EMAIL,
+            [user.email],
+            html_message=html_message,
+        )
 
         return Response({
             "user": RegisterSerializer(user, context=self.get_serializer_context()).data,
             "customer": customer_serializer.data,
-            "message": "Berhasil Registrasi, silakan buka email Anda untuk verifikasi"
+            "message": "Berhasil Registrasi, silakan buka email Anda untuk verifikasi",
         }, status=status.HTTP_201_CREATED)
 
 class VerifyEmailView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
     def get(self, request, token, format=None):
         user = get_object_or_404(User, verification_token=token)
         if user.is_verified:
@@ -82,15 +81,17 @@ class VerifyEmailView(APIView):
     
 class EmailOrUsernameModelBackend(ModelBackend):
     def authenticate(self, request, username=None, password=None, **kwargs):
+        if not username or not password:
+            return None
         try:
             if '@' in username:
-                user = User.objects.get(email=username)
+                user = User.objects.get(email__iexact=username)
             else:
                 user = User.objects.get(username=username)
         except User.DoesNotExist:
             return None
 
-        if user.check_password(password):
+        if user.check_password(password) and self.user_can_authenticate(user):
             return user
         return None
 
@@ -114,14 +115,11 @@ class CustomObtainAuthToken(ObtainAuthToken):
 @permission_classes([IsAuthenticated])
 def logout(request):
     request.user.auth_token.delete()
-    logout(request)
-    return JsonResponse({"message": "Logout successful"})
+    return Response({"message": "Logout successful"}, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
 @authentication_classes([TokenAuthentication])
 @permission_classes([is_admin])
-
-@api_view(['GET'])
 def get_list_user(request):
     users = User.objects.all()
 
@@ -137,23 +135,21 @@ def get_list_user(request):
     return Response(serializer.data, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
-def get_user_by_token(request, token_key):
+@authentication_classes([TokenAuthentication])
+@permission_classes([IsAuthenticated])
+def get_current_user(request):
+    user = request.user
     try:
-        token = Token.objects.get(key=token_key)
-        user = token.user
-
         if user.role == "Customer":
-            customer = Customer.objects.get(user=user)
-            serializer = CustomerSerializerGet(customer)
+            serializer = CustomerSerializerGet(Customer.objects.get(user=user))
         elif user.role == "Admin":
-            admin = Admin.objects.get(user=user)
-            serializer = AdminSerializerGet(admin)
+            serializer = AdminSerializerGet(Admin.objects.get(user=user))
         else:
             serializer = UserSerializer(user)
-            
-        return Response(serializer.data, status=status.HTTP_200_OK)
-    except Token.DoesNotExist:
-        return Response({"error": "User is not logged in"}, status=status.HTTP_401_UNAUTHORIZED)
+    except (Customer.DoesNotExist, Admin.DoesNotExist):
+        serializer = UserSerializer(user)
+
+    return Response(serializer.data, status=status.HTTP_200_OK)
 
 @api_view(['PATCH'])
 @authentication_classes([TokenAuthentication])
@@ -170,18 +166,10 @@ def update_user_status(request, customer_id):
         return Response(serializer.data, status=status.HTTP_200_OK)
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-@api_view(['POST'])
-@authentication_classes([TokenAuthentication])
-@permission_classes([IsAuthenticated])
-def logout(request):
-    request.user.auth_token.delete()
-    logout(request)
-    return JsonResponse({"message": "Logout successful"})
 
 @api_view(['GET'])
 @authentication_classes([TokenAuthentication])
 @permission_classes([is_admin])
-@api_view(['GET'])
 def get_list_customer(request):
     customers = Customer.objects.select_related('user').order_by('user__full_name')
 
